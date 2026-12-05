@@ -93,6 +93,18 @@ function choose(values) {
   return values[randomInteger(0, values.length - 1)];
 }
 
+function validReferenceIds(products, field) {
+  return [
+    ...new Set(
+      products
+        .map((product) => product[field])
+        .filter((id) => id !== null && id !== undefined && id !== "")
+        .map(Number)
+        .filter((id) => Number.isInteger(id) && id > 0),
+    ),
+  ];
+}
+
 function newProduct(overrides = {}) {
   if (state.categoryIds.length === 0 || state.supplierIds.length === 0) {
     throw new Error("Valid category and supplier IDs were not loaded.");
@@ -211,20 +223,8 @@ describe("API de produtos", () => {
           const products = responseBody(response).data;
           expect(products).to.be.an("array");
 
-          state.categoryIds = [
-            ...new Set(
-              products
-                .map((product) => Number(product.category_id))
-                .filter(Number.isInteger),
-            ),
-          ];
-          state.supplierIds = [
-            ...new Set(
-              products
-                .map((product) => Number(product.supplier_id))
-                .filter(Number.isInteger),
-            ),
-          ];
+          state.categoryIds = validReferenceIds(products, "category_id");
+          state.supplierIds = validReferenceIds(products, "supplier_id");
 
           if (
             state.categoryIds.length === 0 ||
