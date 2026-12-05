@@ -2,6 +2,7 @@ name: Cypress API tests
 
 on:
   push:
+  workflow_dispatch:
 
 jobs:
   cypress:

@@ -6,18 +6,8 @@ if (!apiBaseUrl) {
 
 const state = {
   token: undefined,
-  categoryIds: [],
-  supplierIds: [],
-  productForLookup: undefined,
-  duplicateSku: undefined,
-  fullUpdateProduct: undefined,
-  fullUpdatePayload: undefined,
-  productA: undefined,
-  productB: undefined,
-  partialUpdateProduct: undefined,
-  negativeStockProduct: undefined,
-  firstDeleteProduct: undefined,
-  secondDeleteProduct: undefined,
+  referencePairs: [],
+  createdProductIds: new Set(),
 };
 
 function responseBody(response) {
@@ -47,7 +37,16 @@ function apiRequest(method, path, body) {
     options.headers["content-type"] = "application/json";
   }
 
-  return cy.request(options);
+  return cy.request(options).then((response) => {
+    if (method.toUpperCase() === "POST" && response.status === 201) {
+      const product = responseBody(response).data;
+      if (product && product.id !== undefined && product.id !== null) {
+        state.createdProductIds.add(String(product.id));
+      }
+    }
+
+    return response;
+  });
 }
 
 function expectJson(response) {
@@ -93,34 +92,57 @@ function choose(values) {
   return values[randomInteger(0, values.length - 1)];
 }
 
-function validReferenceIds(products, field) {
-  return [
-    ...new Set(
-      products
-        .map((product) => product[field])
-        .filter((id) => id !== null && id !== undefined && id !== "")
-        .map(Number)
-        .filter((id) => Number.isInteger(id) && id > 0),
-    ),
-  ];
+function validReferencePairs(products) {
+  const pairs = new Map();
+
+  products.forEach((product) => {
+    const categoryId = product.category_id;
+    const supplierId = product.supplier_id;
+    if (
+      categoryId === null ||
+      categoryId === undefined ||
+      categoryId === "" ||
+      supplierId === null ||
+      supplierId === undefined ||
+      supplierId === ""
+    ) {
+      return;
+    }
+
+    const pair = {
+      categoryId: Number(categoryId),
+      supplierId: Number(supplierId),
+    };
+    if (
+      Number.isInteger(pair.categoryId) &&
+      pair.categoryId > 0 &&
+      Number.isInteger(pair.supplierId) &&
+      pair.supplierId > 0
+    ) {
+      pairs.set(`${pair.categoryId}:${pair.supplierId}`, pair);
+    }
+  });
+
+  return [...pairs.values()];
 }
 
 function newProduct(overrides = {}) {
-  if (state.categoryIds.length === 0 || state.supplierIds.length === 0) {
-    throw new Error("Valid category and supplier IDs were not loaded.");
+  if (state.referencePairs.length === 0) {
+    throw new Error("Valid category/supplier pairs were not loaded.");
   }
 
   const suffix = `${Date.now().toString(36)}${Math.random()
     .toString(36)
     .slice(2, 8)}`.toUpperCase();
+  const referencePair = choose(state.referencePairs);
 
   return {
     name: `Produto Cypress ${suffix}`,
     price: Number((randomInteger(1, 100000) / 100).toFixed(2)),
     stock_quantity: randomInteger(0, 1000),
     sku: `CYP-${suffix}`,
-    category_id: choose(state.categoryIds),
-    supplier_id: choose(state.supplierIds),
+    category_id: referencePair.categoryId,
+    supplier_id: referencePair.supplierId,
     ...overrides,
   };
 }
@@ -164,11 +186,25 @@ function createProduct(payload = newProduct()) {
   }));
 }
 
-function requireSavedProduct(product, description) {
-  expect(product, `${description} must have been created first`).to.be.an(
-    "object",
+function rejectDuplicateSkuUpdate(productA, productB) {
+  const payload = {
+    name: productA.name,
+    price: Number(productA.price),
+    stock_quantity: Number(productA.stock_quantity),
+    sku: productB.sku,
+    category_id: Number(productA.category_id),
+    supplier_id: Number(productA.supplier_id),
+  };
+
+  return apiRequest("PUT", `/products/${productA.id}`, payload).then(
+    (response) => {
+      expect(response.status).to.equal(409);
+      expect(JSON.stringify(responseBody(response)).toLowerCase()).to.include(
+        "sku",
+      );
+      return productA;
+    },
   );
-  return product;
 }
 
 describe("API de produtos", () => {
@@ -223,20 +259,42 @@ describe("API de produtos", () => {
           const products = responseBody(response).data;
           expect(products).to.be.an("array");
 
-          state.categoryIds = validReferenceIds(products, "category_id");
-          state.supplierIds = validReferenceIds(products, "supplier_id");
+          state.referencePairs = validReferencePairs(products);
 
-          if (
-            state.categoryIds.length === 0 ||
-            state.supplierIds.length === 0
-          ) {
+          if (state.referencePairs.length === 0) {
             throw new Error(
-              "The product listing returned no valid category or supplier IDs.",
+              "The product listing returned no valid category/supplier pairs.",
             );
           }
         })
     }),
   );
+
+  after(() => {
+    if (!state.token || state.createdProductIds.size === 0) {
+      return;
+    }
+
+    return [...state.createdProductIds].reduce(
+      (chain, id) =>
+        chain.then((results) =>
+          apiRequest("DELETE", `/products/${encodeURIComponent(id)}`).then(
+            (response) => {
+              results.push({ id, status: response.status });
+              return results;
+            },
+          ),
+        ),
+      cy.wrap([], { log: false }),
+    ).then((results) => {
+      const failures = results.filter(
+        ({ status }) => ![200, 204, 404].includes(status),
+      );
+      expect(failures, "unexpected product cleanup responses").to.deep.equal(
+        [],
+      );
+    });
+  });
 
   describe("Catálogo e paginação", () => {
     it("mantém a resposta atual para page=0", () =>
@@ -375,11 +433,11 @@ describe("API de produtos", () => {
           expect(body.data.length).to.be.at.most(body.pagination.limit);
         }));
 
-    it("respeita page e limit informados para a consulta filtrada", () =>
-      apiRequest(
-        "GET",
-        "/products?page=1&limit=1&search=Gamer&category_id=10&supplier_id=10&is_active=true",
-      )
+    it("respeita page e limit informados para a consulta filtrada", () => {
+      const referencePair = choose(state.referencePairs);
+      const filters = `category_id=${referencePair.categoryId}&supplier_id=${referencePair.supplierId}&is_active=true`;
+
+      return apiRequest("GET", `/products?page=1&limit=1&${filters}`)
         .then((firstPage) => {
           expect(firstPage.status).to.equal(200);
           const total = responseBody(firstPage).pagination.total;
@@ -389,7 +447,7 @@ describe("API de produtos", () => {
           const page = randomInteger(1, Math.ceil(total / limit));
           return apiRequest(
             "GET",
-            `/products?page=${page}&limit=${limit}&search=Gamer&category_id=10&supplier_id=10&sortBy=price&order=asc&is_active=true`,
+            `/products?page=${page}&limit=${limit}&${filters}&sortBy=price&order=asc`,
           ).then((response) => ({ response, page, limit }));
         })
         .then(({ response, page, limit }) => {
@@ -426,7 +484,8 @@ describe("API de produtos", () => {
             expectMessages(body);
             expect(body.mensagens).to.be.an("array");
           }
-        }));
+        });
+    });
 
     it("retorna até cinco itens na primeira página", () =>
       apiRequest("GET", "/products?page=1&limit=5&is_active=true").then(
@@ -521,28 +580,22 @@ describe("API de produtos", () => {
   });
 
   describe("Cadastro de produtos", () => {
-    it("cria um produto para consultar pelo ID", () =>
-      createProduct().then(({ product }) => {
-        state.productForLookup = product;
-      }));
+    it("cria um produto independente para consulta pelo ID", () =>
+      createProduct().then(() => undefined));
 
-    it("consulta o produto criado pelo ID", () => {
-      const created = requireSavedProduct(
-        state.productForLookup,
-        "lookup product",
-      );
-
-      return requestProductById(created.id).then((response) => {
-        expect(response.status).to.equal(200);
-        const product = responseProduct(response, created.id);
-        expect(product).to.be.an("object");
-        expect(String(product.id)).to.equal(String(created.id));
-        expect(product).to.have.property("name");
-        expect(product).to.have.property("sku");
-        expect(product).to.have.property("price");
-        expect(product.sku).to.equal(created.sku);
-      });
-    });
+    it("consulta um produto recém-criado pelo ID", () =>
+      createProduct().then(({ product: created }) =>
+        requestProductById(created.id).then((response) => {
+          expect(response.status).to.equal(200);
+          const product = responseProduct(response, created.id);
+          expect(product).to.be.an("object");
+          expect(String(product.id)).to.equal(String(created.id));
+          expect(product).to.have.property("name");
+          expect(product).to.have.property("sku");
+          expect(product).to.have.property("price");
+          expect(product.sku).to.equal(created.sku);
+        }),
+      ));
 
     it("cria um produto com dados e referências aleatórios", () =>
       createProduct().then(() => undefined));
@@ -559,9 +612,7 @@ describe("API de produtos", () => {
       }));
 
     it("cria produto com categoria e fornecedor existentes", () =>
-      createProduct().then(({ product }) => {
-        state.duplicateSku = product.sku;
-      }));
+      createProduct().then(() => undefined));
 
     it("rejeita produto sem SKU", () => {
       const payload = newProduct({ sku: "" });
@@ -623,224 +674,193 @@ describe("API de produtos", () => {
       });
     });
 
-    it("rejeita reutilização de SKU", () => {
-      expect(state.duplicateSku).to.be.a("string");
-      const payload = newProduct({ sku: state.duplicateSku });
-      return apiRequest("POST", "/products", payload).then((response) => {
-        expect(response.status).to.equal(409);
-      });
-    });
+    it("rejeita reutilização de SKU", () =>
+      createProduct().then(({ product }) => {
+        const duplicate = newProduct({ sku: product.sku });
+        return apiRequest("POST", "/products", duplicate).then((response) => {
+          expect(response.status).to.equal(409);
+        });
+      }));
   });
 
   describe("Atualização de produtos", () => {
-    it("prepara um produto para atualização completa", () =>
-      createProduct().then(({ product }) => {
-        state.fullUpdateProduct = product;
+    it("cria um produto válido para atualização completa", () =>
+      createProduct().then(() => undefined));
+
+    it("atualiza todos os campos de um produto", () =>
+      createProduct().then(({ product: current }) => {
+        const payload = newProduct({
+          price: 549.99,
+          stock_quantity: 37,
+        });
+
+        return apiRequest("PUT", `/products/${current.id}`, payload).then(
+          (response) => {
+            expect(response.status).to.equal(200);
+            const updated = responseBody(response).data;
+            expect(String(updated.id)).to.equal(String(current.id));
+            expect(updated.name).to.equal(payload.name);
+            expect(updated.sku).to.equal(payload.sku);
+            expect(Number(updated.price)).to.equal(549.99);
+            expect(Number(updated.stock_quantity)).to.equal(37);
+            expect(Number(updated.category_id)).to.equal(
+              Number(payload.category_id),
+            );
+            expect(Number(updated.supplier_id)).to.equal(
+              Number(payload.supplier_id),
+            );
+          },
+        );
       }));
 
-    it("atualiza todos os campos do produto", () => {
-      const current = requireSavedProduct(
-        state.fullUpdateProduct,
-        "full update product",
-      );
-      const payload = newProduct({
-        price: 549.99,
-        stock_quantity: 37,
-      });
-      state.fullUpdatePayload = payload;
+    it("cria um produto de origem com SKU exclusivo", () =>
+      createProduct().then(() => undefined));
 
-      return apiRequest("PUT", `/products/${current.id}`, payload).then(
-        (response) => {
+    it("cria outro produto com SKU exclusivo", () =>
+      createProduct().then(() => undefined));
+
+    it("rejeita atualização com SKU pertencente a outro produto", () =>
+      createProduct().then(({ product: productA }) =>
+        createProduct().then(({ product: productB }) =>
+          rejectDuplicateSkuUpdate(productA, productB),
+        ),
+      ));
+
+    it("preserva o produto quando rejeita um SKU duplicado", () =>
+      createProduct()
+        .then(({ product: productA }) =>
+          createProduct().then(({ product: productB }) =>
+            rejectDuplicateSkuUpdate(productA, productB),
+          ),
+        )
+        .then((productA) =>
+          requestProductById(productA.id).then((response) => {
+            expect(response.status).to.equal(200);
+            const product = responseProduct(response, productA.id);
+            expect(String(product.id)).to.equal(String(productA.id));
+            expect(product.name).to.equal(productA.name);
+            expect(product.sku).to.equal(productA.sku);
+            expect(Number(product.price)).to.equal(Number(productA.price));
+            expect(Number(product.stock_quantity)).to.equal(
+              Number(productA.stock_quantity),
+            );
+          }),
+        ));
+
+    it("cria um produto válido para atualização parcial", () =>
+      createProduct().then(() => undefined));
+
+    it("altera o preço sem modificar os demais campos", () =>
+      createProduct().then(({ product }) =>
+        apiRequest("PATCH", `/products/${product.id}`, {
+          price: 799.99,
+        }).then((response) => {
           expect(response.status).to.equal(200);
           const updated = responseBody(response).data;
-          expect(String(updated.id)).to.equal(String(current.id));
-          expect(updated.name).to.equal(payload.name);
-          expect(updated.sku).to.equal(payload.sku);
-          expect(Number(updated.price)).to.equal(549.99);
-          expect(Number(updated.stock_quantity)).to.equal(37);
-          expect(Number(updated.category_id)).to.equal(
-            Number(payload.category_id),
+          expect(Number(updated.price)).to.equal(799.99);
+          expect(updated.name).to.equal(product.name);
+          expect(updated.sku).to.equal(product.sku);
+          expect(Number(updated.stock_quantity)).to.equal(
+            Number(product.stock_quantity),
           );
-          expect(Number(updated.supplier_id)).to.equal(
-            Number(payload.supplier_id),
-          );
-        },
-      );
-    });
+        }),
+      ));
 
-    it("prepara o produto que será atualizado com SKU duplicado", () =>
-      createProduct().then(({ product }) => {
-        state.productA = product;
-      }));
+    it("confirma a atualização parcial do preço", () =>
+      createProduct().then(({ product }) =>
+        apiRequest("PATCH", `/products/${product.id}`, {
+          price: 799.99,
+        })
+          .then((response) => {
+            expect(response.status).to.equal(200);
+            return requestProductById(product.id);
+          })
+          .then((response) => {
+            expect(response.status).to.equal(200);
+            const updated = responseProduct(response, product.id);
+            expect(Number(updated.price)).to.equal(799.99);
+            expect(updated.name).to.equal(product.name);
+            expect(updated.sku).to.equal(product.sku);
+            expect(Number(updated.stock_quantity)).to.equal(
+              Number(product.stock_quantity),
+            );
+          }),
+      ));
 
-    it("prepara outro produto que fornecerá o SKU duplicado", () =>
-      createProduct().then(({ product }) => {
-        state.productB = product;
-      }));
+    it("cria um produto válido para validar estoque negativo", () =>
+      createProduct().then(() => undefined));
 
-    it("rejeita atualização com SKU pertencente a outro produto", () => {
-      const productA = requireSavedProduct(state.productA, "product A");
-      const productB = requireSavedProduct(state.productB, "product B");
-      const payload = {
-        name: productA.name,
-        price: Number(productA.price),
-        stock_quantity: Number(productA.stock_quantity),
-        sku: productB.sku,
-        category_id: Number(productA.category_id),
-        supplier_id: Number(productA.supplier_id),
-      };
+    it("rejeita atualização para estoque negativo", () =>
+      createProduct().then(({ product }) =>
+        apiRequest("PATCH", `/products/${product.id}`, {
+          stock_quantity: -1,
+        }).then((response) => {
+          expect(response.status).to.equal(400);
+        }),
+      ));
 
-      return apiRequest("PUT", `/products/${productA.id}`, payload).then(
-        (response) => {
-          expect(response.status).to.equal(409);
-          expect(JSON.stringify(responseBody(response)).toLowerCase()).to.include(
-            "sku",
-          );
-        },
-      );
-    });
-
-    it("confirma que o produto permaneceu inalterado após a rejeição", () => {
-      const productA = requireSavedProduct(state.productA, "product A");
-      return requestProductById(productA.id).then((response) => {
-        expect(response.status).to.equal(200);
-        const product = responseProduct(response, productA.id);
-        expect(String(product.id)).to.equal(String(productA.id));
-        expect(product.name).to.equal(productA.name);
-        expect(product.sku).to.equal(productA.sku);
-        expect(Number(product.price)).to.equal(Number(productA.price));
-        expect(Number(product.stock_quantity)).to.equal(
-          Number(productA.stock_quantity),
-        );
-      });
-    });
-
-    it("prepara um produto para atualização parcial", () =>
-      createProduct().then(({ product }) => {
-        state.partialUpdateProduct = product;
-      }));
-
-    it("altera o preço sem modificar os demais campos", () => {
-      const product = requireSavedProduct(
-        state.partialUpdateProduct,
-        "partial update product",
-      );
-
-      return apiRequest("PATCH", `/products/${product.id}`, {
-        price: 799.99,
-      }).then((response) => {
-        expect(response.status).to.equal(200);
-        const updated = responseBody(response).data;
-        expect(Number(updated.price)).to.equal(799.99);
-        expect(updated.name).to.equal(product.name);
-        expect(updated.sku).to.equal(product.sku);
-        expect(Number(updated.stock_quantity)).to.equal(
-          Number(product.stock_quantity),
-        );
-      });
-    });
-
-    it("confirma a atualização parcial do preço", () => {
-      const product = requireSavedProduct(
-        state.partialUpdateProduct,
-        "partial update product",
-      );
-
-      return requestProductById(product.id).then((response) => {
-        expect(response.status).to.equal(200);
-        const updated = responseProduct(response, product.id);
-        expect(Number(updated.price)).to.equal(799.99);
-        expect(updated.name).to.equal(product.name);
-        expect(updated.sku).to.equal(product.sku);
-        expect(Number(updated.stock_quantity)).to.equal(
-          Number(product.stock_quantity),
-        );
-      });
-    });
-
-    it("prepara um produto para validar estoque negativo", () =>
-      createProduct().then(({ product }) => {
-        state.negativeStockProduct = product;
-      }));
-
-    it("rejeita atualização para estoque negativo", () => {
-      const product = requireSavedProduct(
-        state.negativeStockProduct,
-        "negative stock product",
-      );
-
-      return apiRequest("PATCH", `/products/${product.id}`, {
-        stock_quantity: -1,
-      }).then((response) => {
-        expect(response.status).to.equal(400);
-      });
-    });
-
-    it("mantém o estoque original após rejeitar a atualização", () => {
-      const product = requireSavedProduct(
-        state.negativeStockProduct,
-        "negative stock product",
-      );
-
-      return requestProductById(product.id).then((response) => {
-        expect(response.status).to.equal(200);
-        const unchanged = responseProduct(response, product.id);
-        expect(Number(unchanged.stock_quantity)).to.equal(
-          Number(product.stock_quantity),
-        );
-      });
-    });
+    it("preserva o estoque após rejeitar a atualização negativa", () =>
+      createProduct().then(({ product }) =>
+        apiRequest("PATCH", `/products/${product.id}`, {
+          stock_quantity: -1,
+        })
+          .then((response) => {
+            expect(response.status).to.equal(400);
+            return requestProductById(product.id);
+          })
+          .then((response) => {
+            expect(response.status).to.equal(200);
+            const unchanged = responseProduct(response, product.id);
+            expect(Number(unchanged.stock_quantity)).to.equal(
+              Number(product.stock_quantity),
+            );
+          }),
+      ));
   });
 
   describe("Exclusão de produtos", () => {
-    it("prepara um produto para exclusão", () =>
-      createProduct().then(({ product }) => {
-        state.firstDeleteProduct = product;
-      }));
+    it("cria um produto válido para exclusão", () =>
+      createProduct().then(() => undefined));
 
-    it("exclui o produto cadastrado", () => {
-      const product = requireSavedProduct(
-        state.firstDeleteProduct,
-        "first delete product",
-      );
-      return apiRequest("DELETE", `/products/${product.id}`).then((response) => {
-        expect(response.status).to.equal(200);
-      });
-    });
+    it("exclui um produto cadastrado", () =>
+      createProduct().then(({ product }) =>
+        apiRequest("DELETE", `/products/${product.id}`).then((response) => {
+          expect(response.status).to.equal(200);
+        }),
+      ));
 
-    it("confirma que o produto excluído não é encontrado", () => {
-      const product = requireSavedProduct(
-        state.firstDeleteProduct,
-        "first delete product",
-      );
-      return requestProductById(product.id).then((response) => {
-        expect(response.status).to.equal(404);
-      });
-    });
+    it("confirma que um produto excluído não é encontrado", () =>
+      createProduct().then(({ product }) =>
+        apiRequest("DELETE", `/products/${product.id}`)
+          .then((response) => {
+            expect(response.status).to.equal(200);
+            return requestProductById(product.id);
+          })
+          .then((response) => {
+            expect(response.status).to.equal(404);
+          }),
+      ));
 
-    it("prepara outro produto para testar exclusão repetida", () =>
-      createProduct().then(({ product }) => {
-        state.secondDeleteProduct = product;
-      }));
+    it("cria outro produto válido para exclusão", () =>
+      createProduct().then(() => undefined));
 
-    it("exclui o segundo produto cadastrado", () => {
-      const product = requireSavedProduct(
-        state.secondDeleteProduct,
-        "second delete product",
-      );
-      return apiRequest("DELETE", `/products/${product.id}`).then((response) => {
-        expect(response.status).to.equal(200);
-      });
-    });
+    it("exclui um produto antes de verificar a exclusão repetida", () =>
+      createProduct().then(({ product }) =>
+        apiRequest("DELETE", `/products/${product.id}`).then((response) => {
+          expect(response.status).to.equal(200);
+        }),
+      ));
 
-    it("retorna 404 ao excluir novamente o produto", () => {
-      const product = requireSavedProduct(
-        state.secondDeleteProduct,
-        "second delete product",
-      );
-      return apiRequest("DELETE", `/products/${product.id}`).then((response) => {
-        expect(response.status).to.equal(404);
-      });
-    });
+    it("retorna 404 ao excluir novamente um produto", () =>
+      createProduct().then(({ product }) =>
+        apiRequest("DELETE", `/products/${product.id}`)
+          .then((firstResponse) => {
+            expect(firstResponse.status).to.equal(200);
+            return apiRequest("DELETE", `/products/${product.id}`);
+          })
+          .then((response) => {
+            expect(response.status).to.equal(404);
+          }),
+      ));
   });
 });

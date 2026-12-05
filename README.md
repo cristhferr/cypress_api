@@ -1,6 +1,6 @@
 # Cypress API — Produtos
 
-Este projeto executa diretamente no Cypress 46 cenários da API de produtos, escritos em JavaScript e usando `cy.request()`. A suíte autentica uma vez, prepara IDs válidos de categoria e fornecedor e testa paginação, cadastro, atualização e exclusão. Não depende da collection do Postman nem dos arquivos ou diretório do Selenium Java.
+Este projeto executa diretamente no Cypress 46 cenários da API de produtos, escritos em JavaScript e usando `cy.request()`. A suíte autentica uma vez, prepara pares válidos de categoria e fornecedor e testa paginação, cadastro, atualização e exclusão. Cada cenário prepara os próprios produtos, e os filtros de categoria/fornecedor são derivados dos dados retornados pela API. Não depende da collection do Postman nem dos arquivos ou diretório do Selenium Java.
 
 ## Documentação da API
 
@@ -48,13 +48,13 @@ O Cypress Cloud registra e organiza as execuções; o GitHub Actions executa os 
    - `CYPRESS_RECORD_KEY`: record key do projeto no Cypress Cloud.
    - `CYPRESS_API_EMAIL`: e-mail do usuário de teste da API.
    - `CYPRESS_API_PASSWORD`: senha desse usuário.
-3. Envie o workflow ao GitHub. Cada `push` executará a suíte no runner e publicará o resultado no projeto Cypress Cloud. Se a API usar uma URL diferente da padrão, configure `CYPRESS_API_BASE_URL` como variável de repositório no GitHub e adicione-a ao bloco `env` do workflow.
+3. Envie o workflow ao GitHub. Cada `push` executará a suíte no runner e publicará o resultado no projeto Cypress Cloud. Também é possível iniciar uma execução manual em **Actions > Cypress API tests > Run workflow**. Se a API usar uma URL diferente da padrão, configure `CYPRESS_API_BASE_URL` como variável de repositório no GitHub e adicione-a ao bloco `env` do workflow.
 
 Nunca versione a record key ou as credenciais. O GitHub não disponibiliza secrets para workflows iniciados por pull requests de forks.
 
 ## Efeitos dos testes
 
-A suíte envia requisições `POST`, `PUT`, `PATCH` e `DELETE` à API configurada. Ela cria produtos de teste, altera alguns e exclui outros; nem todo produto criado é removido automaticamente. Execute somente contra um ambiente de teste isolado, nunca contra produção, e use uma conta dedicada a testes.
+A suíte envia requisições `POST`, `PUT`, `PATCH` e `DELETE` à API configurada. Ela cria produtos de teste e tenta remover todos eles ao final da execução, inclusive os já excluídos por um cenário. Uma interrupção abrupta (por exemplo, cancelamento do workflow ou indisponibilidade da API) pode impedir a limpeza. Execute somente contra um ambiente de teste isolado, nunca contra produção, e use uma conta dedicada a testes.
 
 ## Solução de problemas
 
