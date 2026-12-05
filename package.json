@@ -1,0 +1,12 @@
+{
+  "name": "cypress-api-tests",
+  "private": true,
+  "scripts": {
+    "test": "cypress run",
+    "open": "cypress open",
+    "test:cloud": "cypress run --record --browser chrome"
+  },
+  "devDependencies": {
+    "cypress": "^16.5.0"
+  }
+}

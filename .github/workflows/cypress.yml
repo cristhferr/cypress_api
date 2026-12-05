@@ -1,0 +1,28 @@
+name: Cypress API tests
+
+on:
+  push:
+
+jobs:
+  cypress:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests and record on Cypress Cloud
+        run: npm run test:cloud
+        env:
+          CYPRESS_RECORD_KEY: ${{ secrets.CYPRESS_RECORD_KEY }}
+          CYPRESS_API_EMAIL: ${{ secrets.CYPRESS_API_EMAIL }}
+          CYPRESS_API_PASSWORD: ${{ secrets.CYPRESS_API_PASSWORD }}
+          CYPRESS_API_BASE_URL: ${{ vars.CYPRESS_API_BASE_URL }}
